@@ -1,447 +1,402 @@
-# DocAi — Automated Documentation-to-RAG Builder
+# DocAI — AI-Powered Documentation Assistant & Quiz Generator
 
-> **Production-quality RAG pipeline** that crawls any official library documentation,
-> converts it to structured Markdown, chunks and embeds it, stores it in a persistent
-> vector database, and exposes a modern Streamlit chat UI — all from a single URL.
+DocAI is an intelligent documentation learning platform that combines
+Retrieval-Augmented Generation (RAG) with dynamic AI-powered assessments.
 
----
+The application automatically crawls technical documentation, processes
+and indexes its content, and enables users to interact with it through
+a conversational assistant and personalized quizzes.
 
-## Table of Contents
+## Key Features
 
-1. [Architecture Overview](#architecture-overview)
-2. [Folder Structure](#folder-structure)
-3. [Installation](#installation)
-4. [Configuration](#configuration)
-5. [Pipeline Walkthrough](#pipeline-walkthrough)
-   - [Crawling](#1-crawling)
-   - [Cleaning & Markdown Generation](#2-cleaning--markdown-generation)
-   - [Metadata](#3-metadata)
-   - [Chunking](#4-chunking)
-   - [Embeddings](#5-embeddings)
-   - [Vector Database](#6-vector-database)
-   - [Retrieval](#7-retrieval)
-   - [RAG Pipeline](#8-rag-pipeline)
-6. [Running the Streamlit App](#running-the-streamlit-app)
-7. [Running Tests](#running-tests)
-8. [Changelog](#changelog)
-9. [Troubleshooting](#troubleshooting)
-10. [Future Improvements](#future-improvements)
+### Documentation Assistant
 
----
+- Automated documentation crawling from website URLs.
+- Intelligent crawler selection and fallback mechanisms.
+- HTML cleaning and Markdown conversion.
+- Semantic text chunking and metadata generation.
+- Persistent vector database storage.
+- Hybrid retrieval using semantic search and BM25.
+- Cross-encoder reranking.
+- Multi-hop retrieval.
+- Conversational question answering.
+- Documentation-grounded responses with source references.
 
-## Architecture Overview
+### Dynamic Quiz Generator
 
-```
-Documentation URL(s)
-       │
-       ▼
-┌──────────────┐
-│   Crawler    │  BackendRouter → Firecrawl / Crawl4AI / Trafilatura / BeautifulSoup
-│              │  URLFilter → RobotsChecker → CrawlLimiter → ContentValidator
-└──────┬───────┘
-       │ clean Markdown + CrawlEvent log
-       ▼
-┌──────────────┐
-│  Preprocessor│  Clean → Chunk → Generate metadata.json
-└──────┬───────┘
-       │ text chunks + metadata
-       ▼
-┌──────────────┐
-│   Embedder   │  BAAI/bge-small-en-v1.5 via SentenceTransformers (batched)
-└──────┬───────┘
-       │ dense vectors
-       ▼
-┌──────────────┐
-│  Vector DB   │  ChromaDB (default) or FAISS — persistent, metadata-indexed
-└──────┬───────┘
-       │ retriever
-       ▼
-┌──────────────┐
-│  RAG Chain   │  LangChain + LangGraph — retrieval → prompt → LLM → citations
-└──────┬───────┘
-       │ answer + sources
-       ▼
-┌──────────────┐
-│ Streamlit UI │  Chat · Source viewer · Chunk viewer · Scores · Settings
-└──────────────┘
-```
+- Automatic MCQ generation from ingested documentation.
+- Knowledge base and library selection.
+- Optional topic-specific quiz generation.
+- Easy, Medium and Hard difficulty levels.
+- Configurable question count.
+- Four answer options per question.
+- Structured JSON generation and validation.
+- Interactive answer selection.
+- Automatic scoring and performance evaluation.
+- Correct answer explanations.
+- Original documentation references.
+- Quiz retake and regeneration functionality.
 
----
+## System Architecture
 
-## Folder Structure
+```mermaid
+flowchart TD
+    A[Documentation URL] --> B[Intelligent Web Crawler]
+    B --> C[Content Extraction]
+    C --> D[Markdown and Metadata]
+    D --> E[Text Preprocessing and Chunking]
+    E --> F[Embedding Generation]
+    F --> G[(ChromaDB Vector Database)]
 
-```
-DocAi/
-├── config/
-│   ├── __init__.py
-│   ├── settings.py          # Pydantic-settings configuration singleton
-│   └── logging_config.py    # Rotating file + console logging setup
-├── crawler/
-│   ├── __init__.py          # Public API: crawl(), DocumentationSpider
-│   ├── spider.py            # Slim orchestrator (~200 lines)
-│   ├── backends/
-│   │   ├── __init__.py
-│   │   ├── base.py          # CrawlResult, ErrorType, _BaseCrawler
-│   │   ├── firecrawl.py     # Cloud API backend (JS-heavy pages)
-│   │   ├── crawl4ai.py      # Async Playwright backend
-│   │   ├── trafilatura.py   # Fast HTTP extraction backend
-│   │   └── beautifulsoup.py # Reliable HTML-parsing fallback
-│   ├── router.py            # Intelligent backend selection + smart retry
-│   ├── filters.py           # URL canonicalization, filtering, domain restriction
-│   ├── politeness.py        # robots.txt enforcement + per-domain rate limiting
-│   ├── validator.py         # Content quality validation (error/CAPTCHA/login detection)
-│   ├── extractor.py         # Link extraction (HTML + Markdown) + MarkdownBuilder
-│   ├── queue.py             # BFS/DFS/priority queue with deduplication
-│   └── report.py            # CrawlEvent per-URL + IngestionReport + JSON output
-├── preprocessing/
-│   ├── __init__.py
-│   ├── cleaner.py           # HTML / Markdown cleaning pipeline
-│   ├── chunker.py           # Semantic + RecursiveCharacterTextSplitter chunking
-│   └── metadata.py          # Document metadata generator
-├── embeddings/
-│   ├── __init__.py
-│   └── embedder.py          # Batched HuggingFace embedding pipeline
-├── vectordb/
-│   ├── __init__.py
-│   └── vector_store.py      # Chroma & FAISS store factory + persistence helpers
-├── retrieval/
-│   ├── __init__.py
-│   └── searcher.py          # Similarity search, MMR (with real scores), Top-K, metadata filters
-├── pipeline/
-│   ├── __init__.py
-│   └── rag_chain.py         # LangGraph RAG workflow with citation handling
-├── prompts/
-│   ├── __init__.py
-│   └── templates.py         # All LangChain prompt templates
-├── ui/
-│   ├── __init__.py
-│   └── app.py               # Streamlit application
-├── utils/
-│   ├── __init__.py
-│   └── helpers.py           # Shared utility functions
-├── logs/                    # Rotating application logs (auto-created)
-├── knowledge_base/          # Ingested Markdown documents + metadata.json files
-│   ├── langchain/
-│   │   └── crawl_report.json  # Per-URL crawl event log (NEW)
-│   └── ...                  # One folder per documentation source
-├── vectordb_storage/        # Persisted vector index files (auto-created)
-├── requirements.txt
-├── .env.example
-└── README.md
+    G --> H[Hybrid Retrieval]
+    H --> I[BM25 and Semantic Search]
+    I --> J[Cross-Encoder Reranking]
+    J --> K[Context and Token Budget Controller]
+
+    K --> L[Documentation Assistant]
+    K --> M[Dynamic Quiz Generator]
+
+    L --> N[Groq LLM]
+    M --> N
+
+    N --> O[Grounded Answers and Citations]
+    N --> P[Structured Quiz JSON]
+
+    P --> Q[Quiz Validation]
+    Q --> R[Interactive MCQs]
+    R --> S[Scoring and Evaluation]
+
+    O --> T[Streamlit Interface]
+    S --> T
 ```
 
----
+## Technology Stack
 
-## Installation
+| Component | Technology |
+|---|---|
+| Programming Language | Python 3.11 |
+| User Interface | Streamlit |
+| LLM Provider | Groq |
+| Language Model | openai/gpt-oss-20b |
+| AI Framework | LangChain |
+| Workflow Orchestration | LangGraph |
+| Vector Database | ChromaDB / FAISS |
+| Embedding Model | BAAI/bge-small-en-v1.5 |
+| Embedding Framework | SentenceTransformers |
+| Sparse Retrieval | BM25 |
+| Dense Retrieval | Semantic Vector Search |
+| Reranking | MS MARCO MiniLM Cross-Encoder |
+| Web Crawling | Trafilatura, BeautifulSoup, Crawl4AI, Firecrawl |
+| Browser Automation | Playwright |
+| Data Validation | Pydantic |
+| Configuration | Python-dotenv |
+| Version Control | Git and GitHub |
+
+## Documentation Processing Pipeline
+
+1. The user provides a documentation URL.
+2. The crawler selects an appropriate extraction backend.
+3. Website content is fetched and converted into Markdown.
+4. Unnecessary HTML elements and duplicate content are removed.
+5. Documentation is divided into meaningful text chunks.
+6. Metadata and source URLs are associated with each chunk.
+7. SentenceTransformers generates vector embeddings.
+8. Embeddings are stored in the persistent vector database.
+9. Relevant chunks are retrieved when the user submits a query.
+10. The LLM generates a documentation-grounded response.
+
+## Quiz Generation Workflow
+
+```mermaid
+flowchart TD
+    A[Select Knowledge Base] --> B[Select Topic]
+    B --> C[Difficulty and Question Count]
+    C --> D[Retrieve Relevant Documentation]
+    D --> E[Context Selection]
+    E --> F[Token Budget Management]
+    F --> G[Groq Quiz Generation]
+    G --> H[Structured JSON Validation]
+    H --> I[Display Interactive Questions]
+    I --> J[User Submits Answers]
+    J --> K[Local Score Calculation]
+    K --> L[Results and Explanations]
+    L --> M[Documentation References]
+```
+
+The quiz generation engine uses the existing knowledge base to create
+multiple-choice questions without requiring additional website crawling.
+
+Generated questions are validated before being displayed. Quiz evaluation
+is performed locally, avoiding unnecessary LLM API requests.
+
+## Token Optimization and API Management
+
+The application includes optimizations designed to reduce unnecessary
+API consumption and prevent oversized requests.
+
+- Configurable context token budgets.
+- Final Top-K retrieval enforcement.
+- Duplicate chunk removal.
+- Relevance-based context selection.
+- Bounded conversation history.
+- Configurable completion token limits.
+- Single-pass RAG response generation.
+- Batched quiz generation.
+- Tokens-per-minute pacing.
+- Graceful handling of API rate-limit errors.
+
+These optimizations improve resource utilization while preserving
+documentation-grounded generation.
+
+## Project Structure
+
+```text
+7thSem_MinorProject/
+|
+|-- config/
+|   |-- settings.py
+|   |-- logging_config.py
+|
+|-- crawler/
+|   |-- backends/
+|   |-- spider.py
+|   |-- router.py
+|   |-- filters.py
+|   |-- validator.py
+|   |-- extractor.py
+|
+|-- preprocessing/
+|   |-- cleaner.py
+|   |-- chunker.py
+|   |-- metadata.py
+|
+|-- embeddings/
+|   |-- embedder.py
+|
+|-- vectordb/
+|   |-- vector_store.py
+|
+|-- retrieval/
+|   |-- searcher.py
+|   |-- hybrid_retriever.py
+|
+|-- pipeline/
+|   |-- rag_chain.py
+|   |-- quiz_chain.py
+|
+|-- prompts/
+|   |-- templates.py
+|   |-- quiz_templates.py
+|
+|-- ui/
+|   |-- app.py
+|   |-- quiz.py
+|
+|-- utils/
+|   |-- helpers.py
+|
+|-- tests/
+|-- requirements.txt
+|-- .env.example
+|-- .gitignore
+|-- README.md
+```
+
+The knowledge base, vector database storage and logs are generated
+locally and excluded from Git version control.
+
+## Installation and Setup
 
 ### Prerequisites
 
-- Python 3.10+
-- `pip`
+- Python 3.11
+- Git
+- Internet connection
+- Groq API key
 
-### Steps
-
-```bash
-# 1. Clone the repository
-git clone https://github.com/PS-Rucha-Parmar/L1_Project-.git
-cd L1_Project-
-
-# 2. Create and activate a virtual environment
-python -m venv .venv
-source .venv/bin/activate   # macOS / Linux
-# .venv\Scripts\Activate.ps1  # Windows PowerShell
-
-# 3. Install dependencies
-pip install -r requirements.txt
-
-# 4. Install Playwright browsers (required by Crawl4AI)
-playwright install chromium
-
-# 5. Copy and configure environment variables
-cp .env.example .env
-# Edit .env with your API keys and preferred settings
-```
-
-### Running (Short Form — no activation needed)
+### 1. Clone the Repository
 
 ```powershell
-# From the project root (DocAi/DocAi/)
-..\.venv\Scripts\streamlit run ui\app.py
+git clone https://github.com/RuchaParmar156/7thSem_MinorProject.git
+cd 7thSem_MinorProject
 ```
 
----
+### 2. Create a Virtual Environment
 
-## Configuration
-
-All configuration is managed through the `.env` file. See `.env.example` for the full list.
-
-### LLM
-
-| Variable | Default | Description |
-|---|---|---|
-| `LLM_PROVIDER` | `groq` | LLM backend: `groq`, `openai`, `anthropic` |
-| `LLM_MODEL` | `llama3-8b-8192` | Model identifier |
-| `LLM_TEMPERATURE` | `0.0` | Sampling temperature |
-
-### Crawler — Core
-
-| Variable | Default | Description |
-|---|---|---|
-| `CRAWLER_TYPE` | `trafilatura` | Preferred backend (router still escalates automatically) |
-| `MAX_DEPTH` | `3` | Maximum recursive link depth |
-| `CONCURRENT_REQUESTS` | `5` | Parallel requests (reserved for future async mode) |
-
-### Crawler — Politeness (NEW)
-
-| Variable | Default | Description |
-|---|---|---|
-| `CRAWL_DELAY_SECONDS` | `0.5` | Min seconds between requests to same domain |
-| `CRAWL_FORCE_ROBOTS` | `false` | Enforce robots.txt disallow rules strictly |
-
-### Crawler — URL Filtering (NEW)
-
-| Variable | Default | Description |
-|---|---|---|
-| `CRAWL_ALLOW_PDF` | `false` | Include PDF files in crawl |
-| `CRAWL_ALLOWED_DOMAINS` | *(empty)* | Comma-separated domain allowlist |
-| `CRAWL_ALLOWED_PREFIXES` | *(empty)* | Comma-separated URL prefix allowlist |
-
-### Crawler — Content Validation (NEW)
-
-| Variable | Default | Description |
-|---|---|---|
-| `CRAWL_MIN_CONTENT_CHARS` | `150` | Reject pages shorter than this |
-| `CRAWL_MIN_CONTENT_WORDS` | `30` | Reject pages with fewer words |
-
-### Crawler — Backend Behaviour (NEW)
-
-| Variable | Default | Description |
-|---|---|---|
-| `CRAWL_BACKEND_TIMEOUT_SECONDS` | `30` | Per-request timeout for all backends |
-| `CRAWL_MAX_RETRIES_PER_BACKEND` | `2` | Max retries before escalating to next backend |
-
-### Embeddings & Retrieval
-
-| Variable | Default | Description |
-|---|---|---|
-| `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | SentenceTransformer model |
-| `VECTOR_DB_TYPE` | `chroma` | `chroma` or `faiss` |
-| `RETRIEVAL_TOP_K` | `8` | Chunks returned per query |
-| `RETRIEVAL_METHOD` | `mmr` | `similarity` or `mmr` |
-| `RETRIEVAL_MIN_SCORE` | `0.1` | Min score for chunk to enter LLM context (NEW) |
-| `LOG_LEVEL` | `INFO` | Logging verbosity |
-
----
-
-## Pipeline Walkthrough
-
-### 1. Crawling
-
-The crawler module (`crawler/`) is now a fully modular pipeline:
-
-**Backend Router** (`crawler/router.py`) — intelligently selects the cheapest capable backend based on URL signals, instead of blindly trying all backends:
-
-| URL Signal | Primary | Fallback |
-|---|---|---|
-| Static docs (`.readthedocs.io`, `/docs/`) | Trafilatura | BeautifulSoup |
-| GitHub / wiki pages | Trafilatura | BeautifulSoup |
-| JS-heavy / SPA | Crawl4AI | Firecrawl |
-| Unknown | Trafilatura → BeautifulSoup | Crawl4AI |
-
-**Smart Retry Logic** — each error type gets a different action:
-
-| Error Type | Action |
-|---|---|
-| `EMPTY` | Escalate to next backend immediately |
-| `TIMEOUT` | Retry once, then escalate |
-| `RATE_LIMIT` | Sleep exponentially, retry same backend |
-| `AUTH` | Skip entirely — never retry |
-| `NETWORK` | Retry once, then escalate |
-
-**URL Filter** (`crawler/filters.py`) — strips tracking parameters and rejects non-content pages:
-- Strips: `utm_source`, `utm_medium`, `fbclid`, `gclid`, and 15+ tracking params
-- Rejects: `/login`, `/signup`, `/privacy`, `/terms`, `/cookies`, `/share`, `/profile`, etc.
-- Enforces same-domain restriction (configurable to multi-domain)
-
-**Content Validator** (`crawler/validator.py`) — rejects pages before ingestion:
-- Error pages (404/403 returning HTTP 200)
-- CAPTCHA / bot-detection pages
-- Cookie consent walls
-- Login / authentication walls
-- Navigation-only pages (>75% link text)
-
-**Crawl Report** — every crawl writes `knowledge_base/<library>/crawl_report.json` with a structured per-URL event log.
-
-### 2. Cleaning & Markdown Generation
-
-`preprocessing/cleaner.py` strips navigation bars, sidebars, footers, advertisements, JavaScript, CSS, cookie banners, and duplicate paragraphs.
-
-`crawler/extractor.py` — `MarkdownBuilder` generates clean Markdown with only content-driven sections (no more 14 empty placeholder headings), plus YAML frontmatter:
-
-```markdown
----
-title: "Page Title"
-url: "https://..."
-library: "langchain"
-backend: "trafilatura"
-word_count: 342
-crawled_at: "2026-07-14T06:00:00Z"
----
-
-## Content
-
-(extracted text)
-
-## References
-
-- Source: [url](url)
+```powershell
+python -m venv .venv
 ```
 
-### 3. Metadata
+### 3. Activate the Virtual Environment
 
-`preprocessing/metadata.py` generates a `_metadata.json` beside every Markdown file containing: `id`, `title`, `library`, `topic`, `url`, `category`, `tags`, `word_count`, `reading_time`, `backend`, `created`, `updated`, `embedding_status`.
-
-### 4. Chunking
-
-`preprocessing/chunker.py` applies **semantic chunking first**, falling back to `RecursiveCharacterTextSplitter` (chunk size 800, overlap 150). Code blocks, tables, lists, and examples are never split mid-structure.
-
-### 5. Embeddings
-
-`embeddings/embedder.py` uses `BAAI/bge-small-en-v1.5` via SentenceTransformers. Documents are processed in configurable batches.
-
-### 6. Vector Database
-
-`vectordb/vector_store.py` wraps both **ChromaDB** (default) and **FAISS** (optional) behind a unified interface. Indexes are persisted to `vectordb_storage/` on every write.
-
-### 7. Retrieval
-
-`retrieval/searcher.py` supports:
-- **Similarity Search** — cosine distance ranking with real scores.
-- **MMR (Maximal Marginal Relevance)** — balances relevance and diversity. Now assigns **real similarity scores** via a parallel lookup (previously hardcoded `1.0` which blocked answer generation).
-- **Metadata Filtering** — filter by library, category, tags, etc.
-- **Configurable Min Score** — `RETRIEVAL_MIN_SCORE=0.1` controls the threshold for including chunks in the LLM context.
-
-### 8. RAG Pipeline
-
-`pipeline/rag_chain.py` implements a **LangGraph** stateful workflow:
-
-```
-[User Query]
-    │
-    ▼
-[Condense Question]  ←─ chat history
-    │
-    ▼
-[Hybrid Retrieve]    ←─ BM25 + semantic → RRF → cross-encoder rerank
-    │
-    ▼
-[Multi-Hop]         ←─ re-retrieves if context is thin
-    │
-    ▼
-[Score Filter]      ←─ settings.retrieval_min_score (default 0.1)
-    │
-    ▼
-[LLM Generate]      ←─ prompt template
-    │
-    ▼
-[Return Answer + Sources]
+```powershell
+.\.venv\Scripts\Activate.ps1
 ```
 
----
+### 4. Install Dependencies
 
-## Running the Streamlit App
-
-```bash
-# Method 1: Activate virtual env first
-..\.venv\Scripts\Activate.ps1
-streamlit run ui\app.py
-
-# Method 2: Direct (no activation needed)
-..\.venv\Scripts\streamlit run ui\app.py
+```powershell
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-The interface provides:
+### 5. Install Playwright Chromium
 
-- **Chat panel** — conversational QA with the documentation.
-- **Source viewer** — expandable source document cards with similarity scores.
-- **Chunk viewer** — raw retrieved chunks with metadata.
-- **Response time** — latency display per query.
-- **Settings sidebar** — switch retrieval method, adjust Top-K, select LLM model.
-- **Ingestion wizard** — crawl new docs directly from the UI.
-
----
-
-## Running Tests
-
-```bash
-# Run all tests
-pytest tests/ -v
-
-# Run a specific test module
-pytest tests/test_crawler.py -v
-pytest tests/test_rag_pipeline.py -v
+```powershell
+python -m playwright install chromium
 ```
 
+### 6. Configure Environment Variables
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Open the `.env` file and configure the following values:
+
+```env
+GROQ_API_KEY=your_groq_api_key
+LLM_PROVIDER=groq
+LLM_MODEL=openai/gpt-oss-20b
+LLM_TEMPERATURE=0.0
+
+CRAWLER_TYPE=trafilatura
+FIRECRAWL_API_KEY=
+
+CRAWL_ALLOWED_DOMAINS=[]
+CRAWL_ALLOWED_PREFIXES=[]
+
+EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
+VECTOR_DB_TYPE=chroma
+```
+
+Generate your Groq API key at:
+
+https://console.groq.com/keys
+
+Firecrawl is optional. Local crawling backends do not require
+a separate crawling API key.
+
+Never commit the `.env` file or expose API credentials.
+
+### 7. Run the Application
+
+```powershell
+python -m streamlit run ui/app.py
+```
+
+Open the application in your browser:
+
+http://localhost:8501
+
+## How to Use
+
+### Documentation Assistant
+
+1. Launch the application.
+2. Open Crawl & Index New Documentation.
+3. Enter a technical documentation URL.
+4. Complete the ingestion process.
+5. Select the desired knowledge base.
+6. Ask questions about the ingested documentation.
+7. View the generated answer and its source references.
+
+Example documentation sources:
+
+- https://docs.python.org/3/tutorial/
+- https://www.w3schools.com/python/python_intro.asp
+
+### Quiz Generator
+
+1. Select Quiz Generator from the sidebar.
+2. Choose an ingested knowledge base.
+3. Enter an optional quiz topic.
+4. Select the difficulty level.
+5. Select the number of questions.
+6. Click Generate Quiz.
+7. Answer the generated questions.
+8. Submit the quiz.
+9. Review your score, correct answers, explanations and sources.
+
+## Application Screenshots
+
+### Documentation Assistant
+
+![Documentation Assistant](screenshots/documentation-assistant.png)
+
+### Dynamic Quiz Generator
+
+![Quiz Generator](screenshots/quiz-generator.png)
+
+### Quiz Results and Evaluation
+
+![Quiz Results](screenshots/quiz-results.png)
+
+## Testing
+
+Run the RAG budgeting regression tests:
+
+```powershell
+python -m unittest discover -s tests -p "test_rag_budgeting.py" -v
+```
+
+Run all discoverable unit tests:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Testing covers areas such as:
+
+- Retrieval deduplication.
+- Top-K enforcement.
+- Context token budgeting.
+- Conversation history management.
+- API error handling.
+- Quiz generation and evaluation.
+
+## Security and Resource Management
+
+- API credentials are stored in environment variables.
+- Sensitive and generated files are excluded from Git.
+- Local embedding generation reduces external API dependency.
+- Quiz scoring is performed locally.
+- Crawled documentation is treated as reference data.
+- API requests are managed through configurable token budgets.
+
+## Known Limitations
+
+- Answer accuracy depends on documentation quality and retrieval relevance.
+- Some websites may restrict automated crawling.
+- Large quizzes may require multiple generation batches.
+- API rate limits may increase quiz generation time.
+- AI-generated questions and explanations may require verification.
+- Initial model loading and indexing may consume significant system resources.
+
+## Future Enhancements
+
+- Adaptive quizzes based on user performance.
+- Personalized learning recommendations.
+- Quiz history and progress tracking.
+- Exportable assessment reports.
+- Flashcard generation.
+- Multilingual documentation support.
+- PDF and document upload support.
+- Improved retrieval evaluation.
+- User authentication.
+- Cloud deployment.
+
+## Academic Project
+
+**Project:** 7th Semester Minor Project
+
+**Domain:** Artificial Intelligence, Generative AI,
+Retrieval-Augmented Generation and Educational Technology.
+
+**Project Name:** DocAI — AI-Powered Documentation
+Assistant and Dynamic Quiz Generator.
+
 ---
 
-## Changelog
-
-### v2.0.0 — Crawler Redesign (2026-07-14)
-
-#### 🆕 New Modules
-- `crawler/backends/` — each backend isolated in its own module with lazy instantiation
-- `crawler/backends/base.py` — `CrawlResult`, `ErrorType` enum, `_BaseCrawler` abstract class
-- `crawler/router.py` — intelligent backend selection (URL classification + smart per-error retry)
-- `crawler/filters.py` — URL canonicalization (strips UTM/tracking params) + configurable URL filter
-- `crawler/politeness.py` — robots.txt enforcement + per-domain `CrawlLimiter`
-- `crawler/validator.py` — content quality validation (rejects error pages, CAPTCHA, login walls)
-- `crawler/extractor.py` — link extraction from both HTML **and** Markdown (fixes JS-site recursion)
-- `crawler/queue.py` — BFS/DFS/priority queue with retry sub-queue
-- `crawler/report.py` — structured `CrawlEvent` per URL + `crawl_report.json` output
-
-#### 🔧 Bugs Fixed
-- **robots.txt bypass** — was fetched but never enforced; now configurable via `CRAWL_FORCE_ROBOTS`
-- **Blind backend retry** — 4 backends × 3 retries = 12 calls per URL; now signal-based routing
-- **UTM param duplicates** — `?utm_source=email` and `?utm_source=twitter` stored as 2 docs; fixed
-- **Link extraction on JS sites** — broke when Firecrawl/Crawl4AI returned Markdown (no HTML); fixed
-- **14 empty section headings** — generated ~14 useless vector DB chunks per document; removed
-- **No content validation** — error pages and login walls ingested; now rejected before storage
-- **BeautifulSoup duplicate text** — `soup.descendants` visited nodes multiple times; fixed
-- **MMR score hardcoded 1.0** — all MMR results got `score=1.0` causing the score filter to fail; fixed with real parallel similarity lookup
-- **Score threshold too strict** — hardcoded `0.3` rejected valid broad/comparison queries; now `RETRIEVAL_MIN_SCORE=0.1`
-
-#### ⚙️ New Settings
-`CRAWL_DELAY_SECONDS`, `CRAWL_FORCE_ROBOTS`, `CRAWL_ALLOW_PDF`, `CRAWL_ALLOWED_DOMAINS`, `CRAWL_ALLOWED_PREFIXES`, `CRAWL_MIN_CONTENT_CHARS`, `CRAWL_MIN_CONTENT_WORDS`, `CRAWL_BACKEND_TIMEOUT_SECONDS`, `CRAWL_MAX_RETRIES_PER_BACKEND`, `RETRIEVAL_MIN_SCORE`
-
----
-
-## Troubleshooting
-
-| Issue | Fix |
-|---|---|
-| `FAISS not found` | Run `pip install faiss-cpu` |
-| `Playwright browser missing` | Run `playwright install chromium` |
-| `ChromaDB migration error` | Delete `vectordb_storage/` and re-ingest |
-| `LLM API key invalid` | Verify your `.env` values |
-| `No documents found` | Check `knowledge_base/` and re-run ingestion |
-| `Embedding mismatch` | Ensure `EMBEDDING_MODEL` is consistent between ingestion and query |
-| `Crawl returns 0 pages` | Try a different `CRAWLER_TYPE` in `.env`; check `crawl_report.json` for details |
-| `⚠️ Not available` despite docs existing | Lower `RETRIEVAL_MIN_SCORE` in `.env` (try `0.05`) |
-| `Crawl blocked by robots.txt` | Set `CRAWL_FORCE_ROBOTS=false` in `.env` |
-
-Check `logs/app.log` and `knowledge_base/<library>/crawl_report.json` for detailed error traces.
-
----
-
-## Future Improvements
-
-- [ ] **Multi-modal RAG** — embed images and diagrams from documentation.
-- [ ] **Hybrid search** — combine BM25 sparse retrieval with dense embeddings.
-- [ ] **Re-ranking** — add a cross-encoder re-ranker (e.g., `ms-marco-MiniLM`) post-retrieval.
-- [ ] **Incremental ingestion** — detect and re-ingest only changed pages.
-- [ ] **Document versioning** — track documentation version history.
-- [ ] **Authentication** — optional password-protected Streamlit deployment.
-- [ ] **API endpoint** — FastAPI wrapper for integration with external systems.
-- [ ] **Multi-language support** — multilingual embedding models.
-- [ ] **Async crawling** — use the existing `concurrent_requests` setting for parallel fetching.
-- [ ] **Query decomposition** — detect comparison queries and retrieve from each library independently.
+Transforming technical documentation into interactive
+learning and intelligent assessments.
