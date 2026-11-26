@@ -140,6 +140,7 @@ class Searcher:
             )
             results = [_doc_to_result(doc, score) for doc, score in pairs]
 
+        results = results[:_k]
         elapsed = time.monotonic() - t0
         logger.info(
             "Retrieved %d result(s) in %.3fs",

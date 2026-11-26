@@ -7,27 +7,28 @@ Architecture
 ------------
   condense_question
         ↓
-  hybrid_retrieve       (BM25 + semantic → RRF → cross-encoder rerank → context expand)
+  hybrid_retrieve       (BM25 + semantic → RRF → cross-encoder rerank → context expand → top_k cap)
         ↓
   multi_hop             (checks context sufficiency; generates sub-query & re-retrieves
-                         up to settings.multi_hop_max_hops times if context is thin)
+                         up to settings.multi_hop_max_hops times if context is thin,
+                         then deduplicates & enforces top_k)
         ↓
-  generate              (multi-doc synthesis prompt → grounded, cited answer)
+  generate              (token budget enforcement → multi-doc synthesis prompt → grounded, cited answer)
 
 LLM Providers : Groq (default), OpenAI, Anthropic – selected via .env.
 
 Dependencies  : langchain-core, langchain-community, langgraph,
                 retrieval.hybrid_retriever, retrieval.searcher,
-                prompts.templates, config.settings, config.logging_config
+                prompts.templates, utils.helpers, config.settings, config.logging_config
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
-from typing import Any, Optional, TypedDict
+from dataclasses import dataclass, field, replace
+from typing import Any, Iterator, Optional, TypedDict
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
@@ -38,11 +39,17 @@ from prompts.templates import (
     CONDENSE_PROMPT,
     MULTI_HOP_PROMPT,
     RAG_CHAT_PROMPT,
+    RAG_SYSTEM_PROMPT,
     format_context,
+    format_context_entry,
 )
+from retrieval.hybrid_retriever import deduplicate_and_limit
 from retrieval.searcher import SearchResult, get_searcher
+from utils.helpers import count_tokens
 
 logger = get_logger(__name__)
+
+_NO_AVAILABLE_DOCS_MSG = "⚠️ This information is not available in the ingested documentation."
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +85,230 @@ class RAGState(TypedDict, total=False):
     answer: str
     library_filter: Optional[str]
     hop_count: int          # number of multi-hop retrieval iterations completed
+    error_message: str      # populated when a graceful LLM error short-circuits
+
+
+# ---------------------------------------------------------------------------
+# Token budgeting, history trimming & error handling helpers
+# ---------------------------------------------------------------------------
+
+def trim_chat_history(
+    chat_history: Optional[list[BaseMessage]],
+    max_messages: Optional[int] = None,
+    max_tokens: Optional[int] = None,
+) -> list[BaseMessage]:
+    """
+    Keep only the most recent conversation messages that fit within both
+    ``max_messages`` and ``max_tokens`` while preserving chronological order.
+    """
+    if not chat_history:
+        return []
+
+    msg_limit = settings.max_history_messages if max_messages is None else max_messages
+    tok_limit = settings.history_token_budget if max_tokens is None else max_tokens
+    if msg_limit <= 0 or tok_limit <= 0:
+        return []
+
+    recent = list(chat_history[-msg_limit:])
+    kept_reversed: list[BaseMessage] = []
+    used_tokens = 0
+
+    for msg in reversed(recent):
+        msg_tokens = count_tokens(str(msg.content)) + 6
+        if used_tokens + msg_tokens > tok_limit:
+            break
+        kept_reversed.append(msg)
+        used_tokens += msg_tokens
+
+    return list(reversed(kept_reversed))
+
+
+def calculate_request_budget(
+    question: str,
+    chat_history: Optional[list[BaseMessage]] = None,
+    context_budget: Optional[int] = None,
+    total_budget: Optional[int] = None,
+    completion_allowance: Optional[int] = None,
+) -> dict[str, int]:
+    """
+    Calculate the token budget for a generation request, accounting for the
+    system prompt, question, conversation history, and completion allowance
+    (including reasoning tokens).
+    """
+    system_base = RAG_SYSTEM_PROMPT.replace("{context}", "")
+    system_tokens = count_tokens(system_base) + 16
+    question_tokens = count_tokens(question) + 6
+    history_tokens = sum(count_tokens(str(m.content)) + 6 for m in (chat_history or []))
+    completion_tokens = (
+        settings.llm_max_tokens if completion_allowance is None else completion_allowance
+    )
+    total_cap = (
+        settings.total_request_token_budget if total_budget is None else total_budget
+    )
+    cfg_context_budget = (
+        settings.context_token_budget if context_budget is None else context_budget
+    )
+
+    overhead_tokens = system_tokens + question_tokens + history_tokens + completion_tokens
+    available_for_context = max(0, total_cap - overhead_tokens)
+    effective_context_budget = max(0, min(cfg_context_budget, available_for_context))
+
+    return {
+        "system_tokens": system_tokens,
+        "question_tokens": question_tokens,
+        "history_tokens": history_tokens,
+        "completion_tokens": completion_tokens,
+        "overhead_tokens": overhead_tokens,
+        "available_for_context": available_for_context,
+        "effective_context_budget": effective_context_budget,
+        "total_budget": total_cap,
+    }
+
+
+def _truncate_doc_to_budget(doc: SearchResult, token_budget: int) -> Optional[SearchResult]:
+    """Truncate a single SearchResult's text so its formatted block fits within *token_budget*."""
+    if token_budget <= 0:
+        return None
+    header_only = format_context_entry(replace(doc, text=""), 1)
+    header_tokens = count_tokens(header_only)
+    text_budget = token_budget - header_tokens
+    if text_budget <= 16:
+        return None
+
+    # Binary search on character index so truncation stays accurate for any tokenizer.
+    raw_text = doc.text
+    lo, hi = 0, len(raw_text)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate_text = raw_text[:mid].rstrip()
+        if mid < len(raw_text):
+            candidate_text += "…"
+        if count_tokens(candidate_text) <= text_budget:
+            best = candidate_text
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    if not best:
+        return None
+    return replace(doc, text=best)
+
+
+def select_chunks_within_budget(
+    docs: list[SearchResult],
+    token_budget: int,
+    top_k: Optional[int] = None,
+    min_score: float = 0.0,
+) -> list[SearchResult]:
+    """
+    Filter, deduplicate, rank by relevance, enforce ``top_k``, and select the
+    highest-relevance chunks whose formatted context fits within ``token_budget``.
+    """
+    if not docs or token_budget <= 0:
+        return []
+
+    eligible = [d for d in docs if getattr(d, "score", 0.0) >= min_score]
+    if not eligible:
+        return []
+
+    cap = len(eligible) if top_k is None else top_k
+    candidates = deduplicate_and_limit(eligible, k=cap)
+
+    selected: list[SearchResult] = []
+    used_tokens = 0
+
+    for doc in candidates:
+        next_index = len(selected) + 1
+        entry_str = format_context_entry(doc, next_index)
+        sep_tokens = 3 if selected else 0
+        entry_tokens = count_tokens(entry_str) + sep_tokens
+        if used_tokens + entry_tokens <= token_budget:
+            selected.append(doc)
+            used_tokens += entry_tokens
+
+    if not selected and candidates:
+        truncated = _truncate_doc_to_budget(candidates[0], token_budget)
+        if truncated is not None:
+            selected.append(truncated)
+
+    return selected
+
+
+def _extract_status_and_message(exc: Exception) -> tuple[Optional[int], str]:
+    """Inspect an exception chain for an HTTP status code and combined message."""
+    seen: set[int] = set()
+    queue: list[BaseException] = [exc]
+    messages: list[str] = []
+    status_code: Optional[int] = None
+
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        messages.append(str(cur))
+
+        if status_code is None:
+            sc = getattr(cur, "status_code", None)
+            if isinstance(sc, int):
+                status_code = sc
+            else:
+                resp = getattr(cur, "response", None)
+                rsc = getattr(resp, "status_code", None)
+                if isinstance(rsc, int):
+                    status_code = rsc
+
+        if getattr(cur, "__cause__", None) is not None:
+            queue.append(cur.__cause__)  # type: ignore[arg-type]
+        if getattr(cur, "__context__", None) is not None:
+            queue.append(cur.__context__)  # type: ignore[arg-type]
+
+    combined = " | ".join(m for m in messages if m)
+    if status_code is None:
+        lower = combined.lower()
+        if "413" in lower or "payload too large" in lower or "request too large" in lower:
+            status_code = 413
+        elif "429" in lower or "too many requests" in lower or "rate_limit_exceeded" in lower:
+            status_code = 429
+    return status_code, combined
+
+
+def _is_oversized_or_rate_limit_error(exc: Exception) -> bool:
+    """Return True if *exc* represents an HTTP 413 or 429 error."""
+    status_code, combined = _extract_status_and_message(exc)
+    lower = combined.lower()
+    return status_code in (413, 429) or "rate_limit_exceeded" in lower or "request too large" in lower
+
+
+def _format_llm_error(exc: Exception) -> str:
+    """Return a clean, user-facing message for LLM provider errors (especially 413/429)."""
+    status_code, combined = _extract_status_and_message(exc)
+    lower = combined.lower()
+
+    is_oversized = (
+        status_code == 413
+        or "request too large" in lower
+        or "payload too large" in lower
+        or ("tokens per minute" in lower and "requested" in lower)
+    )
+    if is_oversized:
+        logger.error("LLM request rejected as oversized (HTTP %s): %s", status_code or 413, combined)
+        return (
+            "⚠️ The request exceeded the LLM provider's token-per-minute limit (HTTP 413). "
+            "Please ask a shorter question, clear older chat history, or reduce "
+            "`CONTEXT_TOKEN_BUDGET` / `RETRIEVAL_TOP_K`."
+        )
+
+    if status_code == 429 or "rate_limit" in lower or "too many requests" in lower:
+        logger.error("LLM rate limit reached (HTTP %s): %s", status_code or 429, combined)
+        return (
+            "⚠️ The LLM provider rate limit was reached (HTTP 429). "
+            "Please wait a moment and try again."
+        )
+
+    logger.error("LLM invocation failed: %s", combined, exc_info=True)
+    return "⚠️ An error occurred while generating the response. Please try again later."
 
 
 # ---------------------------------------------------------------------------
@@ -100,20 +331,50 @@ def _build_llm():
     temperature = settings.llm_temperature
     api_key = settings.active_api_key()
 
-    logger.info("Building LLM | provider=%s | model=%s", provider, model)
+    logger.info(
+        "Building LLM | provider=%s | model=%s | max_tokens=%d | max_retries=%d",
+        provider,
+        model,
+        settings.llm_max_tokens,
+        settings.llm_max_retries,
+    )
 
     if provider == "groq":
         # pyrefly: ignore [missing-import]
         from langchain_groq import ChatGroq  # noqa: PLC0415
-        return ChatGroq(model=model, temperature=temperature, api_key=api_key)
+
+        groq_kwargs: dict[str, Any] = {
+            "model": model,
+            "temperature": temperature,
+            "api_key": api_key,
+            "max_tokens": settings.llm_max_tokens,
+            "max_retries": settings.llm_max_retries,
+        }
+        if settings.llm_reasoning_effort:
+            groq_kwargs["reasoning_effort"] = settings.llm_reasoning_effort
+        return ChatGroq(**groq_kwargs)
 
     if provider == "openai":
         from langchain_openai import ChatOpenAI  # noqa: PLC0415
-        return ChatOpenAI(model=model, temperature=temperature, api_key=api_key)
+
+        return ChatOpenAI(
+            model=model,
+            temperature=temperature,
+            api_key=api_key,
+            max_tokens=settings.llm_max_tokens,
+            max_retries=settings.llm_max_retries,
+        )
 
     if provider == "anthropic":
         from langchain_anthropic import ChatAnthropic  # noqa: PLC0415
-        return ChatAnthropic(model=model, temperature=temperature, api_key=api_key)
+
+        return ChatAnthropic(
+            model=model,
+            temperature=temperature,
+            api_key=api_key,
+            max_tokens=settings.llm_max_tokens,
+            max_retries=settings.llm_max_retries,
+        )
 
     raise ValueError(f"Unknown LLM provider: {provider!r}")
 
@@ -128,17 +389,8 @@ class RAGPipeline:
 
     Retrieval uses hybrid BM25 + semantic search with RRF fusion and
     cross-encoder reranking.  Multi-hop retrieval runs automatically when
-    the initial context is insufficient.
-
-    Usage::
-
-        pipeline = RAGPipeline()
-        response = pipeline.ask("What is LangChain?")
-        print(response.answer)
-
-    Args:
-        library_filter : Optional library name to restrict retrieval.
-        top_k          : Number of final chunks to retrieve (default from settings).
+    the initial context is insufficient, followed by strict top_k and
+    token-budget selection.
     """
 
     def __init__(
@@ -152,10 +404,12 @@ class RAGPipeline:
         self._searcher = get_searcher()
         self._graph = self._build_graph()
         logger.info(
-            "RAGPipeline ready | provider=%s | model=%s | top_k=%d | hybrid=%s | multi_hop=%s",
+            "RAGPipeline ready | provider=%s | model=%s | top_k=%d | context_budget=%d | max_tokens=%d | hybrid=%s | multi_hop=%s",
             settings.llm_provider,
             settings.llm_model,
             self.top_k,
+            settings.context_token_budget,
+            settings.llm_max_tokens,
             settings.hybrid_search_enabled,
             settings.multi_hop_enabled,
         )
@@ -170,27 +424,19 @@ class RAGPipeline:
         chat_history: Optional[list[BaseMessage]] = None,
         library_filter: Optional[str] = None,
     ) -> RAGResponse:
-        """
-        Run the full RAG pipeline for a single question.
-
-        Args:
-            question      : User's natural language question.
-            chat_history  : Previous messages for multi-turn context.
-            library_filter: Restrict retrieval to a specific library.
-
-        Returns:
-            :class:`RAGResponse` with answer, sources, and metadata.
-        """
+        """Run the full RAG pipeline for a single question."""
         t0 = time.monotonic()
+        trimmed_history = trim_chat_history(chat_history)
         initial_state: RAGState = {
             "question": question,
-            "chat_history": chat_history or [],
+            "chat_history": trimmed_history,
             "standalone_question": "",
             "retrieved_docs": [],
             "context": "",
             "answer": "",
             "library_filter": library_filter or self.library_filter,
             "hop_count": 0,
+            "error_message": "",
         }
 
         try:
@@ -199,59 +445,114 @@ class RAGPipeline:
                 config=RunnableConfig(recursion_limit=15),
             )
         except Exception as exc:
-            logger.error("RAG pipeline error: %s", exc, exc_info=True)
             return RAGResponse(
-                answer="An error occurred while generating the response. Please try again later.",
+                answer=_format_llm_error(exc),
                 elapsed_seconds=time.monotonic() - t0,
                 model=settings.llm_model,
             )
 
+        sources = final_state.get("retrieved_docs", [])
         return RAGResponse(
             answer=final_state.get("answer", "I couldn't generate a response."),
-            sources=final_state.get("retrieved_docs", []),
+            sources=sources,
             standalone_question=final_state.get("standalone_question", question),
             context=final_state.get("context", ""),
             elapsed_seconds=time.monotonic() - t0,
             model=settings.llm_model,
-            retrieved_count=len(final_state.get("retrieved_docs", [])),
+            retrieved_count=len(sources),
             hops_used=final_state.get("hop_count", 0),
         )
+
+    def stream_response(
+        self,
+        question: str,
+        chat_history: Optional[list[BaseMessage]] = None,
+        library_filter: Optional[str] = None,
+    ) -> tuple[Iterator[str], RAGResponse]:
+        """
+        Execute retrieval and token budgeting ONCE, then stream the LLM response
+        while populating the returned :class:`RAGResponse` with exact matching sources.
+        """
+        t0 = time.monotonic()
+        lib_filter = library_filter or self.library_filter
+        trimmed_history = trim_chat_history(chat_history)
+
+        try:
+            standalone = self._condense(question, trimmed_history)
+        except Exception as exc:
+            err_msg = _format_llm_error(exc)
+            resp = RAGResponse(
+                answer=err_msg,
+                standalone_question=question,
+                elapsed_seconds=time.monotonic() - t0,
+                model=settings.llm_model,
+            )
+            return iter([err_msg]), resp
+
+        docs = self._retrieve(standalone, lib_filter)
+        hops_used = 0
+        if settings.multi_hop_enabled:
+            docs, hops_used = self._run_multi_hop(standalone, docs, lib_filter)
+
+        prepared = self._prepare_generation(standalone, docs, trimmed_history)
+        selected_docs: list[SearchResult] = prepared["selected_docs"]
+        context: str = prepared["context"]
+
+        response = RAGResponse(
+            answer="",
+            sources=selected_docs,
+            standalone_question=standalone,
+            context=context,
+            elapsed_seconds=0.0,
+            model=settings.llm_model,
+            retrieved_count=len(selected_docs),
+            hops_used=hops_used,
+        )
+
+        if prepared["no_context"]:
+            response.answer = _NO_AVAILABLE_DOCS_MSG
+            response.elapsed_seconds = time.monotonic() - t0
+            return iter([_NO_AVAILABLE_DOCS_MSG]), response
+
+        chain = RAG_CHAT_PROMPT | self._llm | StrOutputParser()
+
+        def _token_generator() -> Iterator[str]:
+            chunks: list[str] = []
+            try:
+                for token in chain.stream(
+                    {
+                        "context": context,
+                        "question": standalone,
+                        "chat_history": prepared["trimmed_history"],
+                    }
+                ):
+                    chunks.append(token)
+                    yield token
+            except Exception as exc:
+                err_msg = _format_llm_error(exc)
+                if chunks:
+                    err_msg = f"\n\n{err_msg}"
+                chunks.append(err_msg)
+                yield err_msg
+            finally:
+                response.answer = "".join(chunks)
+                response.elapsed_seconds = time.monotonic() - t0
+
+        return _token_generator(), response
 
     def stream(
         self,
         question: str,
         chat_history: Optional[list[BaseMessage]] = None,
         library_filter: Optional[str] = None,
-    ):
-        """
-        Stream the RAG answer token-by-token.
-
-        Yields:
-            str: Individual text tokens.
-        """
-        standalone = self._condense(question, chat_history or [])
-        docs = self._retrieve(standalone, library_filter or self.library_filter)
-        # Apply multi-hop if context is thin
-        if settings.multi_hop_enabled:
-            docs = self._do_multi_hop(standalone, docs, library_filter or self.library_filter)
-            
-        min_score = settings.retrieval_min_score
-        valid_docs = [d for d in docs if getattr(d, 'score', 0) >= min_score]
-        if not docs or not valid_docs:
-            yield "⚠️ This information is not available in the ingested documentation."
-            return
-        
-        db_count = self._searcher.count()
-        context = format_context(docs, db_count=db_count)
-
-        chain = RAG_CHAT_PROMPT | self._llm | StrOutputParser()
-        yield from chain.stream(
-            {
-                "context": context,
-                "question": standalone,
-                "chat_history": chat_history or [],
-            }
+    ) -> Iterator[str]:
+        """Stream the RAG answer token-by-token."""
+        token_iter, _ = self.stream_response(
+            question=question,
+            chat_history=chat_history,
+            library_filter=library_filter,
         )
+        yield from token_iter
 
     # ------------------------------------------------------------------
     # LangGraph node functions
@@ -260,125 +561,92 @@ class RAGPipeline:
     def _node_condense(self, state: RAGState) -> RAGState:
         """Node 1: Condense chat history into a standalone question."""
         question = state["question"]
-        history = state.get("chat_history", [])
+        history = trim_chat_history(state.get("chat_history", []))
+        state["chat_history"] = history
 
         if not history:
             state["standalone_question"] = question
             return state
 
         logger.debug("Condensing question with %d history messages.", len(history))
-        chain = CONDENSE_PROMPT | self._llm | StrOutputParser()
-        standalone = chain.invoke(
-            {"chat_history": _format_history(history), "question": question}
-        )
-        state["standalone_question"] = standalone.strip()
+        try:
+            state["standalone_question"] = self._condense(question, history)
+        except Exception as exc:
+            if _is_oversized_or_rate_limit_error(exc):
+                state["error_message"] = _format_llm_error(exc)
+                state["standalone_question"] = question
+            else:
+                logger.warning("Question condensing failed (%s); using raw question.", exc)
+                state["standalone_question"] = question
         return state
 
     def _node_retrieve(self, state: RAGState) -> RAGState:
-        """Node 2: Hybrid retrieval (BM25 + semantic → RRF → rerank → expand)."""
+        """Node 2: Hybrid retrieval (BM25 + semantic → RRF → rerank → expand → top_k)."""
+        if state.get("error_message"):
+            return state
+
         standalone = state.get("standalone_question") or state["question"]
         lib_filter = state.get("library_filter")
 
         docs = self._retrieve(standalone, lib_filter)
         state["retrieved_docs"] = docs
-        
-        db_count = self._searcher.count()
-        state["context"] = format_context(docs, db_count=db_count)
 
         logger.info("Retrieved %d chunk(s) for: %r", len(docs), standalone[:80])
         return state
 
     def _node_multi_hop(self, state: RAGState) -> RAGState:
-        """
-        Node 3: Multi-hop retrieval.
-
-        If the current context is thin (< settings.multi_hop_min_words words),
-        the LLM generates a focused sub-query and we retrieve again, merging
-        new unique documents with the existing set.
-
-        Repeats up to settings.multi_hop_max_hops times.
-        """
-        if not settings.multi_hop_enabled:
+        """Node 3: Multi-hop retrieval when initial context is thin."""
+        if state.get("error_message") or not settings.multi_hop_enabled:
             return state
 
-        hop_count = state.get("hop_count", 0)
         results = state.get("retrieved_docs", [])
         question = state.get("standalone_question") or state["question"]
         lib_filter = state.get("library_filter")
 
-        while hop_count < settings.multi_hop_max_hops:
-            total_words = sum(len(r.text.split()) for r in results)
-            if total_words >= settings.multi_hop_min_words:
-                logger.info(
-                    "Multi-hop: context sufficient (%d words) – stopping at hop %d.",
-                    total_words, hop_count,
-                )
-                break
-
-            logger.info(
-                "Multi-hop: thin context (%d words) – generating sub-query (hop %d/%d).",
-                total_words, hop_count + 1, settings.multi_hop_max_hops,
-            )
-
-            # Generate a focused sub-query
-            context_summary = format_context(results)[:600]
-            try:
-                chain = MULTI_HOP_PROMPT | self._llm | StrOutputParser()
-                sub_query = chain.invoke(
-                    {"question": question, "context_summary": context_summary}
-                ).strip()
-            except Exception as exc:
-                logger.warning("Sub-query generation failed: %s", exc)
-                break
-
-            if not sub_query:
-                break
-
-            logger.info("Sub-query: %r", sub_query[:100])
-
-            # Retrieve with sub-query and merge unique results
-            new_docs = self._retrieve(sub_query, lib_filter)
-            existing_ids = {r.chunk_id for r in results}
-            for doc in new_docs:
-                if doc.chunk_id not in existing_ids:
-                    existing_ids.add(doc.chunk_id)
-                    results.append(doc)
-
-            hop_count += 1
-
-        state["retrieved_docs"] = results
-        db_count = self._searcher.count()
-        state["context"] = format_context(results, db_count=db_count)
+        merged, hop_count = self._run_multi_hop(question, results, lib_filter)
+        state["retrieved_docs"] = merged
         state["hop_count"] = hop_count
         return state
 
     def _node_generate(self, state: RAGState) -> RAGState:
-        """Node 4: Generate a synthesised, grounded, cited answer."""
-        docs = state.get("retrieved_docs", [])
-        min_score = settings.retrieval_min_score
-        valid_docs = [d for d in docs if getattr(d, 'score', 0) >= min_score]
-        if not docs or not valid_docs:
-            state["answer"] = "⚠️ This information is not available in the ingested documentation."
+        """Node 4: Enforce token budget, format context, and generate a cited answer."""
+        if state.get("error_message"):
+            state["answer"] = state["error_message"]
+            state["retrieved_docs"] = []
+            state["context"] = ""
             return state
 
-        context = state.get("context", "")
+        docs = state.get("retrieved_docs", [])
         question = state.get("standalone_question") or state["question"]
         history = state.get("chat_history", [])
 
+        prepared = self._prepare_generation(question, docs, history)
+        state["retrieved_docs"] = prepared["selected_docs"]
+        state["context"] = prepared["context"]
+
+        if prepared["no_context"]:
+            state["answer"] = _NO_AVAILABLE_DOCS_MSG
+            return state
+
         chain = RAG_CHAT_PROMPT | self._llm | StrOutputParser()
-        answer = chain.invoke(
-            {
-                "context": context,
-                "question": question,
-                "chat_history": history,
-            }
-        )
+        try:
+            answer = chain.invoke(
+                {
+                    "context": prepared["context"],
+                    "question": question,
+                    "chat_history": prepared["trimmed_history"],
+                }
+            )
+        except Exception as exc:
+            state["answer"] = _format_llm_error(exc)
+            return state
+
         state["answer"] = answer
         logger.info(
             "Answer generated (%d chars) | hops=%d | sources=%d.",
             len(answer),
             state.get("hop_count", 0),
-            len(state.get("retrieved_docs", [])),
+            len(state["retrieved_docs"]),
         )
         return state
 
@@ -408,7 +676,7 @@ class RAGPipeline:
     # ------------------------------------------------------------------
 
     def _condense(self, question: str, history: list[BaseMessage]) -> str:
-        """Condense follow-up question using chat history."""
+        """Condense follow-up question using bounded chat history."""
         if not history:
             return question
         chain = CONDENSE_PROMPT | self._llm | StrOutputParser()
@@ -421,11 +689,12 @@ class RAGPipeline:
         query: str,
         library_filter: Optional[str],
     ) -> list[SearchResult]:
-        """Run hybrid or fallback retrieval for *query*."""
+        """Run hybrid or fallback retrieval for *query* and enforce top_k."""
         if settings.hybrid_search_enabled:
             from retrieval.hybrid_retriever import get_hybrid_retriever  # noqa: PLC0415
+
             retriever = get_hybrid_retriever()
-            return retriever.retrieve(
+            docs = retriever.retrieve(
                 query=query,
                 k=self.top_k,
                 library_filter=library_filter,
@@ -433,48 +702,147 @@ class RAGPipeline:
                 rerank=settings.reranker_enabled,
                 expand_context=settings.context_expansion_enabled,
             )
+            return deduplicate_and_limit(docs, self.top_k)
 
-        # Fallback: original single-strategy searcher
         if library_filter:
-            return self._searcher.search_by_library(
+            docs = self._searcher.search_by_library(
                 query=query, library=library_filter, k=self.top_k
             )
-        return self._searcher.search(query=query, k=self.top_k)
+        else:
+            docs = self._searcher.search(query=query, k=self.top_k)
+        return deduplicate_and_limit(docs, self.top_k)
 
-    def _do_multi_hop(
+    def _run_multi_hop(
         self,
         question: str,
         docs: list[SearchResult],
         library_filter: Optional[str],
-    ) -> list[SearchResult]:
+    ) -> tuple[list[SearchResult], int]:
         """
-        Inline multi-hop helper used by the ``stream()`` path
-        (which bypasses the LangGraph graph).
+        Shared multi-hop helper used by both LangGraph and ``stream_response()``.
+        Preserves legitimate multi-hop retrieval while deduplicating and enforcing
+        ``self.top_k`` after merging.
         """
-        hop = 0
-        while hop < settings.multi_hop_max_hops:
-            total_words = sum(len(r.text.split()) for r in docs)
+        hop_count = 0
+        results = deduplicate_and_limit(docs, self.top_k)
+        seen_queries = {question.strip().lower()}
+
+        while hop_count < settings.multi_hop_max_hops:
+            total_words = sum(len(r.text.split()) for r in results)
             if total_words >= settings.multi_hop_min_words:
+                logger.info(
+                    "Multi-hop: context sufficient (%d words) – stopping at hop %d.",
+                    total_words,
+                    hop_count,
+                )
                 break
+
+            logger.info(
+                "Multi-hop: thin context (%d words) – generating sub-query (hop %d/%d).",
+                total_words,
+                hop_count + 1,
+                settings.multi_hop_max_hops,
+            )
+
             db_count = self._searcher.count()
-            context_summary = format_context(docs, db_count=db_count)[:600]
+            context_summary = format_context(results, db_count=db_count)[:600]
             try:
                 chain = MULTI_HOP_PROMPT | self._llm | StrOutputParser()
                 sub_query = chain.invoke(
                     {"question": question, "context_summary": context_summary}
                 ).strip()
-            except Exception:
+            except Exception as exc:
+                logger.warning("Sub-query generation failed: %s", exc)
                 break
-            if not sub_query:
+
+            norm_sub = sub_query.strip().lower()
+            if not norm_sub or norm_sub in seen_queries:
+                logger.info("Multi-hop: empty or duplicate sub-query – stopping.")
                 break
+            seen_queries.add(norm_sub)
+            logger.info("Sub-query: %r", sub_query[:100])
+
             new_docs = self._retrieve(sub_query, library_filter)
-            existing_ids = {r.chunk_id for r in docs}
-            for doc in new_docs:
-                if doc.chunk_id not in existing_ids:
-                    existing_ids.add(doc.chunk_id)
-                    docs.append(doc)
-            hop += 1
-        return docs
+            results = deduplicate_and_limit(results + new_docs, self.top_k)
+            hop_count += 1
+
+        return results, hop_count
+
+    def _prepare_generation(
+        self,
+        question: str,
+        docs: list[SearchResult],
+        chat_history: list[BaseMessage],
+    ) -> dict[str, Any]:
+        """
+        Filter, deduplicate, cap, and budget-select chunks so displayed sources
+        and LLM context match 1-to-1, and log full request token accounting.
+        """
+        retrieved_count = len(docs)
+        trimmed_history = trim_chat_history(chat_history)
+        budget = calculate_request_budget(question, trimmed_history)
+        min_score = settings.retrieval_min_score
+        valid_docs = [d for d in docs if getattr(d, "score", 0.0) >= min_score]
+
+        if not docs or not valid_docs:
+            logger.info(
+                "Prompt budget | retrieved_chunks=%d | selected_chunks=0 | "
+                "estimated_input_tokens=%d | completion_allowance=%d | total_request_tokens=%d",
+                retrieved_count,
+                budget["system_tokens"] + budget["question_tokens"] + budget["history_tokens"],
+                budget["completion_tokens"],
+                budget["overhead_tokens"],
+            )
+            return {
+                "no_context": True,
+                "selected_docs": [],
+                "context": "",
+                "trimmed_history": trimmed_history,
+                "budget": budget,
+            }
+
+        selected_docs = select_chunks_within_budget(
+            valid_docs,
+            token_budget=budget["effective_context_budget"],
+            top_k=self.top_k,
+            min_score=min_score,
+        )
+        db_count = self._searcher.count()
+        context = format_context(selected_docs, db_count=db_count)
+        context_tokens = count_tokens(context)
+
+        estimated_input_tokens = (
+            budget["system_tokens"]
+            + budget["question_tokens"]
+            + budget["history_tokens"]
+            + context_tokens
+        )
+        completion_allowance = budget["completion_tokens"]
+        total_request_tokens = estimated_input_tokens + completion_allowance
+
+        logger.info(
+            "Prompt budget | retrieved_chunks=%d | selected_chunks=%d | "
+            "context_tokens=%d | estimated_input_tokens=%d | "
+            "completion_allowance=%d | total_request_tokens=%d | budget_limit=%d",
+            retrieved_count,
+            len(selected_docs),
+            context_tokens,
+            estimated_input_tokens,
+            completion_allowance,
+            total_request_tokens,
+            budget["total_budget"],
+        )
+
+        return {
+            "no_context": False,
+            "selected_docs": selected_docs,
+            "context": context,
+            "trimmed_history": trimmed_history,
+            "budget": budget,
+            "estimated_input_tokens": estimated_input_tokens,
+            "completion_allowance": completion_allowance,
+            "total_request_tokens": total_request_tokens,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -499,16 +867,6 @@ def ask(
     chat_history: Optional[list[BaseMessage]] = None,
     library_filter: Optional[str] = None,
 ) -> RAGResponse:
-    """
-    Module-level convenience function to run the RAG pipeline.
-
-    Args:
-        question      : User's question.
-        chat_history  : Optional conversation history.
-        library_filter: Optional library filter.
-
-    Returns:
-        :class:`RAGResponse`.
-    """
+    """Module-level convenience function to run the RAG pipeline."""
     pipeline = RAGPipeline(library_filter=library_filter)
     return pipeline.ask(question, chat_history=chat_history)

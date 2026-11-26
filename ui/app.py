@@ -163,6 +163,15 @@ def _render_sidebar() -> None:
             unsafe_allow_html=True,
         )
 
+        # ── Navigation ─────────────────────────────────────────────────────
+        st.markdown('<p class="sidebar-section">🧭 Mode</p>', unsafe_allow_html=True)
+        st.radio(
+            "Navigation",
+            options=["💬 Documentation Assistant", "📝 Quiz Generator"],
+            label_visibility="collapsed",
+            key="nav_mode",
+        )
+
         # ── Knowledge base stats ───────────────────────────────────────────
         st.markdown('<p class="sidebar-section">📚 Knowledge Base</p>', unsafe_allow_html=True)
         doc_counts = count_documents()
@@ -479,15 +488,17 @@ def _handle_user_message(prompt: str) -> None:
     with st.chat_message("assistant"):
         pipeline = _load_pipeline(st.session_state.library_filter)
 
-        # Stream tokens.
+        # Run retrieval + budgeting once, then stream tokens and reuse exact sources.
         placeholder = st.empty()
         streamed = ""
+        response = None
         try:
-            for token in pipeline.stream(
+            token_iter, response = pipeline.stream_response(
                 question=prompt,
                 chat_history=st.session_state.chat_history,
                 library_filter=st.session_state.library_filter,
-            ):
+            )
+            for token in token_iter:
                 streamed += token
                 placeholder.markdown(streamed + "▌")
             placeholder.markdown(streamed)
@@ -495,16 +506,7 @@ def _handle_user_message(prompt: str) -> None:
             streamed = f"⚠️ Error generating response: {exc}"
             placeholder.markdown(streamed)
 
-        # Also run the non-streaming path to get structured metadata.
-        response = pipeline.ask(
-            question=prompt,
-            chat_history=st.session_state.chat_history,
-            library_filter=st.session_state.library_filter,
-        )
-
-        # Use the streamed text for the answer (richer), but take metadata
-        # from the structured response.
-        sources = response.sources
+        sources = response.sources if response is not None else []
         if sources:
             _render_sources(sources)
 
@@ -515,14 +517,22 @@ def _handle_user_message(prompt: str) -> None:
     st.session_state.chat_history.append(HumanMessage(content=prompt))
     st.session_state.chat_history.append(AIMessage(content=streamed))
 
-    # Keep history bounded.
-    if len(st.session_state.chat_history) > 20:
-        st.session_state.chat_history = st.session_state.chat_history[-20:]
+    # Keep LLM chat history bounded by configured limit.
+    max_history = settings.max_history_messages
+    if max_history <= 0:
+        st.session_state.chat_history = []
+    elif len(st.session_state.chat_history) > max_history:
+        st.session_state.chat_history = st.session_state.chat_history[-max_history:]
 
     # Store metadata for the top bar.
-    st.session_state.last_elapsed = response.elapsed_seconds
-    st.session_state.last_model = response.model
-    st.session_state.last_retrieved = response.retrieved_count
+    if response is not None:
+        st.session_state.last_elapsed = response.elapsed_seconds
+        st.session_state.last_model = response.model
+        st.session_state.last_retrieved = response.retrieved_count
+    else:
+        st.session_state.last_elapsed = 0.0
+        st.session_state.last_model = settings.llm_model
+        st.session_state.last_retrieved = 0
     st.session_state.last_sources = sources
 
     st.rerun()
@@ -597,7 +607,12 @@ def _render_sources(sources: list) -> None:
 
 def main() -> None:
     _render_sidebar()
-    _render_chat()
+    if st.session_state.get("nav_mode") == "📝 Quiz Generator":
+        from ui.quiz import render_quiz_page
+
+        render_quiz_page()
+    else:
+        _render_chat()
 
 
 if __name__ == "__main__":

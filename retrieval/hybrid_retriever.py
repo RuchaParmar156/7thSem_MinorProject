@@ -75,7 +75,56 @@ def _parse_tags(raw: Any) -> list[str]:
 
 def _result_key(result) -> str:
     """Stable deduplication key for a SearchResult."""
-    return result.chunk_id or result.text[:120]
+    chunk_id = getattr(result, "chunk_id", "")
+    if chunk_id:
+        return f"id:{chunk_id}"
+    source_url = getattr(result, "source_url", "")
+    if source_url:
+        return f"coord:{source_url}#{getattr(result, 'chunk_index', 0)}"
+    return f"text:{result.text.strip()[:160]}"
+
+
+def deduplicate_and_limit(results: list, k: int) -> list:
+    """
+    Deduplicate SearchResult items, sort by relevance descending (preferring
+    primary chunks over expanded neighbors on ties), and enforce a hard ``k`` limit.
+    """
+    if not results or k <= 0:
+        return []
+
+    best_by_key: dict[str, Any] = {}
+    best_by_text: dict[str, str] = {}
+
+    for item in results:
+        key = _result_key(item)
+        norm_text = item.text.strip()
+        is_expanded = bool((getattr(item, "metadata", None) or {}).get("_expanded", False))
+        rank_tuple = (float(getattr(item, "score", 0.0)), not is_expanded)
+
+        # Resolve collisions on either stable key or identical text.
+        existing_key = best_by_text.get(norm_text) if norm_text else None
+        target_key = existing_key if existing_key and existing_key != key else key
+
+        prev = best_by_key.get(target_key)
+        if prev is None:
+            best_by_key[key] = item
+            if norm_text:
+                best_by_text[norm_text] = key
+        else:
+            prev_expanded = bool((getattr(prev, "metadata", None) or {}).get("_expanded", False))
+            prev_tuple = (float(getattr(prev, "score", 0.0)), not prev_expanded)
+            if rank_tuple > prev_tuple:
+                best_by_key[target_key] = item
+
+    deduped = sorted(
+        best_by_key.values(),
+        key=lambda r: (
+            float(getattr(r, "score", 0.0)),
+            not bool((getattr(r, "metadata", None) or {}).get("_expanded", False)),
+        ),
+        reverse=True,
+    )
+    return deduped[:k]
 
 
 # ---------------------------------------------------------------------------
@@ -353,17 +402,20 @@ class HybridRetriever:
         if rerank and fused:
             fused = self._reranker.rerank(query, fused, top_n=rerank_top_n)
 
-        # 5. Take final top-k
-        top = fused[:k]
+        # 5. Take top-k candidates before expansion
+        top = deduplicate_and_limit(fused, k)
 
-        # 6. Context expansion
+        # 6. Context expansion (followed by deduplication + strict final top-k cap)
+        pre_cap_count = len(top)
         if expand_context and top:
-            top = self._expand_context(top, neighbors=1)
+            expanded = self._expand_context(top, neighbors=1)
+            pre_cap_count = len(expanded)
+            top = deduplicate_and_limit(expanded, k)
 
         elapsed = time.monotonic() - t0
         logger.info(
-            "Hybrid retrieval | semantic=%d | bm25=%d -> fused=%d | final=%d | %.3fs",
-            len(semantic), len(bm25), len(fused), len(top), elapsed,
+            "Hybrid retrieval | semantic=%d | bm25=%d -> fused=%d | expanded=%d | final=%d (top_k=%d) | %.3fs",
+            len(semantic), len(bm25), len(fused), pre_cap_count, len(top), k, elapsed,
         )
         return top
 

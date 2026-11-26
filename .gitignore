@@ -16,3 +16,7 @@ logs/
 .vscode/
 .idea/
 *.sqlite3
+knowledge_base/
+.pytest_cache/
+.coverage
+.streamlit/secrets.toml

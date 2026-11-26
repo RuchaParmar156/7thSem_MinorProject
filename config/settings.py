@@ -60,6 +60,31 @@ class Settings(BaseSettings):
         le=2.0,
         description="LLM sampling temperature.",
     )
+    llm_max_tokens: int = Field(
+        default=1024,
+        ge=64,
+        le=8192,
+        description=(
+            "Maximum completion tokens per LLM call "
+            "(accounts for both reasoning and final output tokens)."
+        ),
+    )
+    llm_reasoning_effort: Literal["low", "medium", "high"] | None = Field(
+        default=None,
+        description=(
+            "Optional reasoning effort for reasoning-capable Groq models "
+            "(e.g. openai/gpt-oss-20b)."
+        ),
+    )
+    llm_max_retries: int = Field(
+        default=0,
+        ge=0,
+        le=3,
+        description=(
+            "Client SDK retry count. Default 0 prevents blindly retrying "
+            "oversized (HTTP 413/429) requests."
+        ),
+    )
 
     # ------------------------------------------------------------------
     # Crawler — core
@@ -262,6 +287,37 @@ class Settings(BaseSettings):
         default=200,
         ge=50,
         description="Trigger multi-hop when total retrieved context has fewer words than this.",
+    )
+
+    # ------------------------------------------------------------------
+    # Context & Request Token Budgeting
+    # ------------------------------------------------------------------
+    context_token_budget: int = Field(
+        default=3000,
+        ge=256,
+        le=32000,
+        description="Maximum token budget allocated to formatted retrieved context.",
+    )
+    total_request_token_budget: int = Field(
+        default=6500,
+        ge=1024,
+        le=128000,
+        description=(
+            "Target maximum total tokens per LLM request "
+            "(system prompt + history + context + question + completion allowance)."
+        ),
+    )
+    max_history_messages: int = Field(
+        default=6,
+        ge=0,
+        le=50,
+        description="Maximum number of recent conversation messages included in prompts.",
+    )
+    history_token_budget: int = Field(
+        default=800,
+        ge=0,
+        le=8000,
+        description="Maximum token budget allocated to conversation history.",
     )
 
     # ------------------------------------------------------------------

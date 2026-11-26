@@ -19,6 +19,8 @@ Dependencies  : langchain-core
 
 from __future__ import annotations
 
+from typing import Any
+
 from langchain_core.prompts import (
     ChatPromptTemplate,
     HumanMessagePromptTemplate,
@@ -169,6 +171,36 @@ NO_CONTEXT_RESPONSE = (
 # Context formatter – multi-source, hierarchical
 # ---------------------------------------------------------------------------
 
+def format_context_entry(result: Any, index: int) -> str:
+    """Format a single SearchResult as a numbered context block."""
+    hierarchy = getattr(result, "section_hierarchy", [])
+    if not hierarchy:
+        hierarchy = [
+            x for x in [
+                result.library, result.category, result.topic, result.heading
+            ] if x
+        ]
+
+    breadcrumb = " › ".join(hierarchy) if hierarchy else result.heading or "Documentation"
+    url = result.source_url or "#"
+    score = f"{result.score:.3f}"
+    is_expanded = (getattr(result, "metadata", None) or {}).get("_expanded", False)
+    expanded_tag = "  *(adjacent context)*" if is_expanded else ""
+
+    badges: list[str] = []
+    if getattr(result, "has_code", False):
+        badges.append("💻 code")
+    if getattr(result, "has_table", False):
+        badges.append("📊 table")
+    badge_str = "  " + " · ".join(badges) if badges else ""
+
+    header = (
+        f"### [{index}] {breadcrumb}{expanded_tag}\n"
+        f"**URL:** <{url}>  |  **Relevance:** `{score}`{badge_str}"
+    )
+    return f"{header}\n\n{result.text}"
+
+
 def format_context(results: list, db_count: int = -1) -> str:
     """
     Format a list of :class:`~retrieval.searcher.SearchResult` objects into
@@ -192,37 +224,5 @@ def format_context(results: list, db_count: int = -1) -> str:
             return "[SYSTEM NOTE: The vector database is empty. Provide the Empty DB message.]"
         return "[SYSTEM NOTE: The vector database has documents, but no matches were found. Provide the No Match message.]"
 
-    sections: list[str] = []
-
-    for i, result in enumerate(results, start=1):
-        # Section hierarchy breadcrumb
-        hierarchy = getattr(result, "section_hierarchy", [])
-        if not hierarchy:
-            parts = [
-                x for x in [
-                    result.library, result.category, result.topic, result.heading
-                ] if x
-            ]
-            hierarchy = parts
-
-        breadcrumb = " › ".join(hierarchy) if hierarchy else result.heading or "Documentation"
-        url = result.source_url or "#"
-        score = f"{result.score:.3f}"
-        is_expanded = result.metadata.get("_expanded", False)
-        expanded_tag = "  *(adjacent context)*" if is_expanded else ""
-
-        # Content-type badges
-        badges: list[str] = []
-        if result.has_code:
-            badges.append("💻 code")
-        if result.has_table:
-            badges.append("📊 table")
-        badge_str = "  " + " · ".join(badges) if badges else ""
-
-        header = (
-            f"### [{i}] {breadcrumb}{expanded_tag}\n"
-            f"**URL:** <{url}>  |  **Relevance:** `{score}`{badge_str}"
-        )
-        sections.append(f"{header}\n\n{result.text}")
-
+    sections = [format_context_entry(result, i) for i, result in enumerate(results, start=1)]
     return "\n\n---\n\n".join(sections)

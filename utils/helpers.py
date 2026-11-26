@@ -22,8 +22,10 @@ Dependencies  : pathlib, re, json (stdlib)
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -90,17 +92,42 @@ def format_elapsed(seconds: float) -> str:
     return f"{minutes}m {secs:02d}s"
 
 
+@lru_cache(maxsize=1)
+def _get_token_encoder():
+    """Return a cached tiktoken encoder if available, otherwise None."""
+    try:
+        import tiktoken  # noqa: PLC0415
+
+        for encoding_name in ("o200k_base", "cl100k_base"):
+            try:
+                return tiktoken.get_encoding(encoding_name)
+            except Exception:
+                continue
+    except Exception:
+        return None
+    return None
+
+
 def count_tokens(text: str) -> int:
     """
-    Approximate token count using the heuristic: 1 token ≈ 4 characters.
+    Estimate token count using tiktoken when available, with a conservative
+    character-based fallback (ceil(len / 3.5)).
 
     Args:
         text: Input string.
 
     Returns:
-        Estimated token count.
+        Estimated token count (0 for empty strings).
     """
-    return max(1, len(text) // 4)
+    if not text:
+        return 0
+    encoder = _get_token_encoder()
+    if encoder is not None:
+        try:
+            return len(encoder.encode(text, disallowed_special=()))
+        except Exception:
+            pass
+    return max(1, math.ceil(len(text) / 3.5))
 
 
 # ---------------------------------------------------------------------------
