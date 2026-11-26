@@ -317,21 +317,6 @@ Example documentation sources:
 7. Answer the generated questions.
 8. Submit the quiz.
 9. Review your score, correct answers, explanations and sources.
-
-## Application Screenshots
-
-### Documentation Assistant
-
-![Documentation Assistant](screenshots/documentation-assistant.png)
-
-### Dynamic Quiz Generator
-
-![Quiz Generator](screenshots/quiz-generator.png)
-
-### Quiz Results and Evaluation
-
-![Quiz Results](screenshots/quiz-results.png)
-
 ## Testing
 
 Run the RAG budgeting regression tests:
